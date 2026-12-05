@@ -294,6 +294,7 @@ This is useful when integrating with identity providers such as Keycloak, Auth0,
 Set `oidc.issuer` to the base URL of the OIDC provider. `vmauth` will:
 1. Fetch `{issuer}/.well-known/openid-configuration` to discover the `jwks_uri`.
 2. Download the JSON Web Key Set (JWKS) from the `jwks_uri` to obtain the public keys used to verify JWT signatures.
+   Only `RSA` and `EC` (`P-256`, `P-384`, `P-521`) keys are supported. Keys of other types, such as `OKP` (Ed25519), and keys with missing or invalid members are skipped with a warning.
 3. Automatically refresh the keys every 5 minutes to handle key rotation.
 
 JWT tokens must contain an `iss` claim that matches the configured `issuer` value exactly.
@@ -572,6 +573,10 @@ The following placeholders are supported:
 | `{{.LogsExtraFilters}}`       | `logs_extra_filters` string array                       |
 | `{{.LogsExtraStreamFilters}}` | `logs_extra_stream_filters` string array                |
 
+Multiple `metrics_extra_filters` items are merged with `and` logic {{% available_from "v1.158.0" %}} (previously `or`), so a time series is selected only if it matches all of them.
+To select time series matching any of several filters, put them into a single item separated by [`or`](https://docs.victoriametrics.com/victoriametrics/keyconcepts/#filtering-by-multiple-or-filters),
+e.g. `["{team=\"a\" or team=\"b\"}"]`.
+
 Placeholders are supported in the following locations:
 
 - **URL path** — only `{{.MetricsTenant}}`, `{{.LogsAccountID}}` and `{{.LogsProjectID}}` are allowed in path segments.
@@ -712,6 +717,7 @@ The `sso` section fields:
 - `oidc.scopes` — the OAuth2 scopes. The `openid` scope is always included.
 - `oidc.session_duration` — this caps session cookie lifetime. Actual `MaxAge` = min(`session_duration`, token `exp`). Go duration syntax, e.g., `10m`, `1h`. Defaults to `10m`.
 - `oidc.default_redirect_url` — the redirect target after login if the original URL fails validation. Defaults to `/`.
+- `oidc.auth_params` - additional query parameters for the [authentication request](https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest) sent to the IdP. See [SSO authentication request parameters](https://docs.victoriametrics.com/victoriametrics/vmauth/#sso-authentication-request-parameters).
 - `oidc.insecure` — disables `Secure` cookie flag and uses HTTP callback URIs. Used for local dev only; when `vmauth` runs behind a TLS-terminating proxy, keep this `false`.
 
 Register the following URL in your IdP as the Authorized redirect URI:
@@ -728,6 +734,82 @@ After login, the ID token works as a standard JWT — all [JWT claim matching](h
 If a user authenticates but no `users` entry matches their token claims, `vmauth` shows the login page with an "Access Denied" error message.
 
 By default, the cookie token is not proxied to backends. To forward the ID token as an `Authorization: Bearer` header, set `proxy_cookie_authorization_token: Authorization` in the `jwt` user config.
+
+#### SSO authentication request parameters
+
+The `oidc.auth_params` map adds provider-specific query parameters to the authentication request sent to the IdP,
+such as `prompt`, `login_hint` or the provider extensions listed below.
+Parameters set by `vmauth` (`response_type`, `client_id`, `redirect_uri`, `scope`, `nonce` and `state`) can't be overridden.
+
+These parameters are sent via the browser, so the user can modify or remove them. Use them to streamline the login page,
+not to restrict access. Restrict access with `match_claims` on claims of the signed ID token instead.
+
+[Google](https://developers.google.com/identity/openid-connect/openid-connect#authenticationuriparameters) - `hd` limits the account chooser
+to accounts of the given Google Workspace domain. The `hd` claim of the ID token contains the user's domain:
+
+```yaml
+sso:
+  - src_host: 'sso\.example\.com'
+    oidc:
+      issuer: 'https://accounts.google.com'
+      client_id: 'theClientID.apps.googleusercontent.com'
+      client_secret: 'theClientSecret'
+      scopes: ['openid', 'email']
+      cookie_secret: 'theCookieSecret1234567890'
+      auth_params:
+        hd: 'example.com'
+        prompt: 'select_account'
+
+users:
+  - jwt:
+      match_claims:
+        iss: 'https://accounts.google.com'
+        aud: 'theClientID.apps.googleusercontent.com'
+        hd: 'example.com'
+      oidc:
+        issuer: 'https://accounts.google.com'
+    url_prefix: "http://vmsingle:8428"
+```
+
+[Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc#send-the-sign-in-request) - `domain_hint` skips
+the email-based discovery on the sign-in page and redirects federated users to their home realm.
+Restrict sign-in to a single tenant by using the tenant-specific issuer, since `vmauth` verifies the `iss` claim:
+
+```yaml
+sso:
+  - src_host: 'sso\.example\.com'
+    oidc:
+      issuer: 'https://login.microsoftonline.com/<tenant-id>/v2.0'
+      # ...
+      auth_params:
+        domain_hint: 'example.com'
+```
+
+[Keycloak](https://www.keycloak.org/docs/latest/server_admin/index.html) - `kc_idp_hint` skips the Keycloak login page
+and redirects the user to the identity provider with the given alias:
+
+```yaml
+sso:
+  - src_host: 'sso\.example\.com'
+    oidc:
+      issuer: 'https://keycloak.example.com/realms/master'
+      # ...
+      auth_params:
+        kc_idp_hint: 'github'
+```
+
+[Auth0](https://auth0.com/docs/api/authentication/authorization-code-flow/authorize-application) - `connection` sends the user directly
+to the given connection, and `organization` selects the organization to log in to:
+
+```yaml
+sso:
+  - src_host: 'sso\.example\.com'
+    oidc:
+      issuer: 'https://example.auth0.com/'
+      # ...
+      auth_params:
+        connection: 'google-oauth2'
+```
 
 See also [authorization](#authorization), [security](#security), [routing](#routing) and [load balancing](#load-balancing) docs.
 
@@ -941,6 +1023,17 @@ The `arg=value` format means exact matching of **the whole** `arg` query arg val
 The `arg=~regex` format means regex matching of **the whole** `arg` query arg value to the given `regex`.
 If at least a single query arg in the request matches at least one `src_query_args` entry, then the request is routed to the given `url_prefix`.
 
+Set `src_query_args_match_all: true`{{% available_from "v1.157.0" %}} in order to route the request to the given `url_prefix` only if all the `src_query_args` entries match.
+For example, the following config routes requests to `http://app1-backend/` only if they contain both `db=foo` and `env=prod` query args:
+
+```yaml
+unauthorized_user:
+  url_map:
+  - src_query_args: ["db=foo", "env=prod"]
+    src_query_args_match_all: true
+    url_prefix: "http://app1-backend/"
+```
+
 ### Routing by header
 
 `src_headers` option can be specified inside `url_map` in order to route requests by the given HTTP request header.
@@ -958,6 +1051,17 @@ unauthorized_user:
 ```
 
 If `src_headers` contains multiple entries, then it is enough to match only a single entry in order to route the request to the given `url_prefix`.
+
+Set `src_headers_match_all: true`{{% available_from "v1.157.0" %}} in order to route the request to the given `url_prefix` only if all the `src_headers` entries match.
+For example, the following config routes requests to `http://app1-backend/` only if they contain both `AccountID: 1` and `ProjectID: 0` headers:
+
+```yaml
+unauthorized_user:
+  url_map:
+  - src_headers: ["AccountID: 1", "ProjectID: 0"]
+    src_headers_match_all: true
+    url_prefix: "http://app1-backend/"
+```
 
 ### Routing by multiple parts
 
@@ -1680,7 +1784,7 @@ To enable TLS on the public listener while keeping the internal listener non-TLS
       url_prefix: "http://127.0.0.1:9999/"
     ```
 
-1. When `vmauth` routes [multitenant](https://docs.victoriametrics.com/victoriametrics/cluster-victoriametrics/#multitenant-reads) requests, you must explicitly set `extra_label`, `extra_filters`, and `extra_filters[]` in `url_prefix`. Without this, a client can supply its own `extra_filters` or `extra_filters[]` values and bypass the tenant restriction set via `extra_label`, because `vmselect` combines these filters with `OR` logic.
+1. When `vmauth` routes [multitenant](https://docs.victoriametrics.com/victoriametrics/cluster-victoriametrics/#multitenant-reads) requests to older `vmselect` versions, you must explicitly set both `extra_filters` and `extra_filters[]` in `url_prefix`. Otherwise, a client can supply its own `extra_filters` or `extra_filters[]` values and bypass the tenant restriction, because these versions merge the filters with `OR` logic. Starting from {{% available_from "v1.158.0" %}}, `vmselect` merges the filters with `AND` logic, so client-supplied `extra_filters` can only narrow down the tenant restriction.
 
     ```yaml
     unauthorized_user:

@@ -2,7 +2,6 @@ package storage
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"math/rand"
 	"path/filepath"
@@ -496,9 +495,6 @@ func TestIndexDB(t *testing.T) {
 			MinTimestamp: time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).UnixMilli(),
 			MaxTimestamp: time.Date(now.Year(), now.Month(), now.Day(), 23, 59, 59, 999_999_999, time.UTC).UnixMilli(),
 		}
-		if disablePerDayIndex {
-			searchTR = globalIndexTimeRange
-		}
 
 		s := MustOpenStorage(t.Name(), OpenOptions{
 			DisablePerDayIndex: disablePerDayIndex,
@@ -619,7 +615,7 @@ func testIndexDBCheckTSIDByName(db *indexDB, mns []MetricName, tsids []TSID, dat
 
 		// Search for metric name for the given metricID.
 		var ok bool
-		metricNameCopy, ok = db.searchMetricName(metricNameCopy[:0], tsidLocal.MetricID, false)
+		metricNameCopy, ok = db.searchMetricName(metricNameCopy[:0], date, tsidLocal.MetricID, false)
 		if !ok {
 			return fmt.Errorf("cannot find metricName for metricID=%d; i=%d", tsidLocal.MetricID, i)
 		}
@@ -628,7 +624,7 @@ func testIndexDBCheckTSIDByName(db *indexDB, mns []MetricName, tsids []TSID, dat
 		}
 
 		// Try searching metric name for non-existent MetricID.
-		buf, found := db.searchMetricName(nil, 1, false)
+		buf, found := db.searchMetricName(nil, date, 1, false)
 		if found {
 			return fmt.Errorf("unexpected metricName found for non-existing metricID; got %X", buf)
 		}
@@ -719,8 +715,16 @@ func testIndexDBCheckTSIDByName(db *indexDB, mns []MetricName, tsids []TSID, dat
 		if err != nil {
 			return fmt.Errorf("cannot search by exact tag filter: %w", err)
 		}
-		if !reflect.DeepEqual(tsidsCached, tsidsFound) {
-			return fmt.Errorf("unexpected tsids returned; got\n%+v; want\n%+v", tsidsCached, tsidsFound)
+		if isConcurrent {
+			// Concurrent workers may register and flush series with the same name
+			// between the two searches, so the cached result may contain more tsids.
+			if !testHasTSID(tsidsCached, tsid) {
+				return fmt.Errorf("tsids is missing in cached exact tsidsFound\ntsid=%+v\ntsidsFound=%+v\ntfs=%s\nmn=%s\ni=%d", tsid, tsidsCached, tfs, mn, i)
+			}
+		} else {
+			if !reflect.DeepEqual(tsidsCached, tsidsFound) {
+				return fmt.Errorf("unexpected tsids returned; got\n%+v; want\n%+v", tsidsCached, tsidsFound)
+			}
 		}
 
 		// Add negative filter for zeroing search results.
@@ -1399,6 +1403,120 @@ func TestMatchTagFilters(t *testing.T) {
 	}
 }
 
+func TestIndexDBContainsTimeRange(t *testing.T) {
+	defer testRemoveAll(t)
+	for _, disablePerDayIndex := range []bool{false, true} {
+		name := fmt.Sprintf("disablePerDayIndex=%t", disablePerDayIndex)
+		t.Run(name, func(t *testing.T) {
+			testIndexDBContainsTimeRange(t, disablePerDayIndex)
+		})
+	}
+}
+
+func testIndexDBContainsTimeRange(t *testing.T, disablePerDayIndex bool) {
+	s := MustOpenStorage(t.Name(), OpenOptions{
+		DisablePerDayIndex: disablePerDayIndex,
+	})
+	defer s.MustClose()
+	ptw := s.tb.MustGetPartition(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli())
+	defer s.tb.PutPartition(ptw)
+	// indexDB time range is [2026-01-01T00:00:00.000Z, 2026-01-31T23:59:59.999Z].
+	db := ptw.pt.idb
+
+	f := func(tr TimeRange, wantContains bool, wantTR TimeRange) {
+		t.Helper()
+		gotContains, gotTR := db.containsTimeRange(tr)
+		if gotContains != wantContains {
+			t.Fatalf("unexpected containsTimeRange(%s) result: got %t, want %t", &tr, gotContains, wantContains)
+		}
+		if wantContains && disablePerDayIndex {
+			wantTR = globalIndexTimeRange
+		}
+		if gotTR != wantTR {
+			t.Fatalf("unexpected containsTimeRange(%s) adjusted time range: got %s, want %s", &tr, &gotTR, &wantTR)
+		}
+	}
+
+	var tr TimeRange
+
+	// Invalid time range: max ts is before min ts
+	tr.MinTimestamp = time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC).UnixMilli()
+	tr.MaxTimestamp = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	f(tr, false, tr)
+
+	// Time range before indexDB time range.
+	tr.MinTimestamp = time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC).UnixMilli()
+	tr.MaxTimestamp = time.Date(2025, 12, 31, 23, 59, 59, 999_999_999, time.UTC).UnixMilli()
+	f(tr, false, tr)
+
+	// Time range overlaps with indexDB time range on first millisecond.
+	tr.MinTimestamp = time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC).UnixMilli()
+	tr.MaxTimestamp = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	f(tr, true, TimeRange{
+		MinTimestamp: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
+		MaxTimestamp: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
+	})
+
+	// Time range overlaps with indexDB time range on the left.
+	tr.MinTimestamp = time.Date(2025, 12, 15, 0, 0, 0, 0, time.UTC).UnixMilli()
+	tr.MaxTimestamp = time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC).UnixMilli()
+	f(tr, true, TimeRange{
+		MinTimestamp: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
+		MaxTimestamp: time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC).UnixMilli(),
+	})
+
+	// Time range is the first few days of the indexDB time range.
+	tr.MinTimestamp = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	tr.MaxTimestamp = time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC).UnixMilli()
+	f(tr, true, tr)
+
+	// Time range is fully included into indexDB time range.
+	tr.MinTimestamp = time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC).UnixMilli()
+	tr.MaxTimestamp = time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC).UnixMilli()
+	f(tr, true, tr)
+
+	// Time range with the same min and max timestamp that is included into
+	// indexDB time range.
+	tr.MinTimestamp = time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC).UnixMilli()
+	tr.MaxTimestamp = tr.MinTimestamp
+	f(tr, true, tr)
+
+	// Time range is the last few days of the indexDB time range.
+	tr.MinTimestamp = time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC).UnixMilli()
+	tr.MaxTimestamp = time.Date(2026, 1, 31, 23, 59, 59, 999_000_000, time.UTC).UnixMilli()
+	f(tr, true, tr)
+
+	// Time range overlaps with indexDB time range on the right.
+	tr.MinTimestamp = time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC).UnixMilli()
+	tr.MaxTimestamp = time.Date(2026, 2, 15, 0, 0, 0, 0, time.UTC).UnixMilli()
+	f(tr, true, TimeRange{
+		MinTimestamp: time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC).UnixMilli(),
+		MaxTimestamp: time.Date(2026, 1, 31, 23, 59, 59, 999_000_000, time.UTC).UnixMilli(),
+	})
+
+	// Time range overlaps with indexDB time range on its last millisecond.
+	tr.MinTimestamp = time.Date(2026, 1, 31, 23, 59, 59, 999_000_000, time.UTC).UnixMilli()
+	tr.MaxTimestamp = time.Date(2026, 2, 15, 0, 0, 0, 0, time.UTC).UnixMilli()
+	f(tr, true, TimeRange{
+		MinTimestamp: time.Date(2026, 1, 31, 23, 59, 59, 999_000_000, time.UTC).UnixMilli(),
+		MaxTimestamp: time.Date(2026, 1, 31, 23, 59, 59, 999_000_000, time.UTC).UnixMilli(),
+	})
+
+	// Time range is after indexDB time range.
+	tr.MinTimestamp = time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	tr.MaxTimestamp = time.Date(2026, 2, 15, 0, 0, 0, 0, time.UTC).UnixMilli()
+	f(tr, false, tr)
+
+	// Time range fully matches indexDB time range.
+	tr = db.tr
+	f(tr, true, tr)
+
+	// Time range fully includes indexDB time range.
+	tr.MinTimestamp = time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	tr.MaxTimestamp = time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	f(tr, true, db.tr)
+}
+
 func TestIndexDBSearchTSIDs(t *testing.T) {
 	defer testRemoveAll(t)
 	for _, disablePerDayIndex := range []bool{false, true} {
@@ -1474,9 +1592,10 @@ func testIndexDBSearchTSIDs(t *testing.T, disablePerDayIndex bool) {
 		for date := baseDate - days + 1; date <= baseDate; date++ {
 			assertMetricIDs(date, metricsPerDay, perDayMetricIDs[date])
 		}
+	} else {
+		// Check that all the metrics are found in global index
+		assertMetricIDs(globalIndexDate, metricsPerDay*days, allMetricIDs)
 	}
-	// Check that all the metrics are found in global index
-	assertMetricIDs(globalIndexDate, metricsPerDay*days, allMetricIDs)
 
 	db.putIndexSearch(is2)
 
@@ -1505,7 +1624,6 @@ func testIndexDBSearchTSIDs(t *testing.T, disablePerDayIndex bool) {
 	}
 	wantTSIDCount := metricsPerDay
 	if disablePerDayIndex {
-		tr = globalIndexTimeRange
 		wantTSIDCount = days * metricsPerDay
 	}
 	assertTSIDs(tfs, tr, wantTSIDCount)
@@ -1515,10 +1633,89 @@ func testIndexDBSearchTSIDs(t *testing.T, disablePerDayIndex bool) {
 		MinTimestamp: timestamp - msecPerDay*days,
 		MaxTimestamp: timestamp,
 	}
-	if disablePerDayIndex {
-		tr = globalIndexTimeRange
-	}
 	assertTSIDs(tfs, tr, metricsPerDay*days)
+}
+
+// TestIndexDBSearchTSIDs_ConcurrentFlush verifies that a series flushed before
+// the search starts is returned by this search when other goroutines search
+// for the same tag filters during the flush.
+//
+// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/11916
+func TestIndexDBSearchTSIDs_ConcurrentFlush(t *testing.T) {
+	defer testRemoveAll(t)
+
+	const searchers = 4
+	const series = 200
+	timestamp := time.Date(2019, time.October, 15, 5, 1, 0, 0, time.UTC).UnixMilli()
+	date := uint64(timestamp) / msecPerDay
+	tr := TimeRange{
+		MinTimestamp: timestamp - msecPerHour,
+		MaxTimestamp: timestamp,
+	}
+
+	s := MustOpenStorage(t.Name(), OpenOptions{})
+	defer s.MustClose()
+	ptw := s.tb.MustGetPartition(timestamp)
+	defer s.tb.PutPartition(ptw)
+	db := ptw.pt.idb
+
+	// Use many distinct tag filters matching all the series, so concurrent searches
+	// mostly miss tagFiltersToMetricIDsCache and search the index during the flush.
+	tfss := make([][]*TagFilters, 256)
+	for i := range tfss {
+		tfs := NewTagFilters()
+		if err := tfs.Add(nil, []byte("testMetric"), false, false); err != nil {
+			t.Fatalf("cannot add filter: %s", err)
+		}
+		if err := tfs.Add([]byte("filter"), fmt.Appendf(nil, "%d", i), true, false); err != nil {
+			t.Fatalf("cannot add negative filter: %s", err)
+		}
+		tfss[i] = []*TagFilters{tfs}
+	}
+
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range searchers {
+		wg.Go(func() {
+			for j := i; ; j++ {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				if _, err := db.SearchTSIDs(noDeadlineContext, nil, tfss[j%len(tfss)], tr, 1e5); err != nil {
+					t.Errorf("SearchTSIDs() failed unexpectedly in concurrent searcher: %s", err)
+					return
+				}
+			}
+		})
+	}
+	defer func() {
+		close(stopCh)
+		wg.Wait()
+	}()
+
+	for i := range series {
+		mn := MetricName{
+			MetricGroup: []byte("testMetric"),
+		}
+		mn.AddTag("series", fmt.Sprintf("%d", i))
+		mn.sortTags()
+		var tsid TSID
+		generateTSID(&tsid, &mn)
+		createAllIndexesForMetricName(db, &mn, &tsid, date)
+		db.tb.DebugFlush()
+
+		for j := range tfss {
+			tsids, err := db.SearchTSIDs(noDeadlineContext, nil, tfss[j], tr, 1e5)
+			if err != nil {
+				t.Fatalf("SearchTSIDs() failed unexpectedly: %s", err)
+			}
+			if !testHasTSID(tsids, &tsid) {
+				t.Fatalf("series %d is missing in the search results for tag filters %d after the flush; got %d tsids; want %d", i, j, len(tsids), i+1)
+			}
+		}
+	}
 }
 
 func TestIndexDBSearchLabelNames(t *testing.T) {
@@ -1591,9 +1788,6 @@ func testIndexDBSearchLabelNames(t *testing.T, disablePerDayIndex bool) {
 		MinTimestamp: timestamp - msecPerDay,
 		MaxTimestamp: timestamp,
 	}
-	if disablePerDayIndex {
-		tr = globalIndexTimeRange
-	}
 	assertLabelNames(nil, tr, allLabelNames)
 
 	// Perform a search within a day.
@@ -1601,9 +1795,6 @@ func testIndexDBSearchLabelNames(t *testing.T, disablePerDayIndex bool) {
 	tr = TimeRange{
 		MinTimestamp: timestamp - 2*msecPerHour - 1,
 		MaxTimestamp: timestamp,
-	}
-	if disablePerDayIndex {
-		tr = globalIndexTimeRange
 	}
 
 	// Check SearchLabelNames with the specified filter and time range.
@@ -1630,6 +1821,104 @@ func testIndexDBSearchLabelNames(t *testing.T, disablePerDayIndex bool) {
 		t.Fatalf("cannot add filter: %s", err)
 	}
 	assertLabelNames(tfsComposite, tr, allLabelNames)
+}
+
+func TestIndexDBSearchLabelNames_metricsWithoutLabels(t *testing.T) {
+	defer testRemoveAll(t)
+	for _, disablePerDayIndex := range []bool{false, true} {
+		name := fmt.Sprintf("disablePerDayIndex=%t", disablePerDayIndex)
+		t.Run(name, func(t *testing.T) {
+			testIndexDBSearchLabelNames_metricsWithoutLabels(t, disablePerDayIndex)
+		})
+	}
+}
+
+func testIndexDBSearchLabelNames_metricsWithoutLabels(t *testing.T, disablePerDayIndex bool) {
+	const numMetrics = 100
+	tr := TimeRange{
+		MinTimestamp: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
+		MaxTimestamp: time.Date(2026, 11, 1, 23, 59, 59, 999_999_999, time.UTC).UnixMilli(),
+	}
+
+	s := MustOpenStorage(t.Name(), OpenOptions{
+		DisablePerDayIndex: disablePerDayIndex,
+	})
+	defer s.MustClose()
+	ptw := s.tb.MustGetPartition(tr.MinTimestamp)
+	defer s.tb.PutPartition(ptw)
+	db := ptw.pt.idb
+
+	is := db.getIndexSearch()
+	for i := range numMetrics {
+		name := fmt.Sprintf("metric_%d", i)
+		mn := MetricName{
+			MetricGroup: []byte(name),
+		}
+		metricNameBuf := mn.Marshal(nil)
+		date := uint64(tr.MinTimestamp+rand.Int63n(tr.MaxTimestamp-tr.MinTimestamp)) / msecPerDay
+
+		var tsid TSID
+		if !is.getTSIDByMetricName(&tsid, metricNameBuf, date) {
+			generateTSID(&tsid, &mn)
+			createAllIndexesForMetricName(db, &mn, &tsid, date)
+		}
+	}
+	db.putIndexSearch(is)
+	db.tb.DebugFlush()
+
+	assertLabelNames := func(tfs *TagFilters, want []string) {
+		t.Helper()
+		var tfss []*TagFilters
+		if tfs != nil {
+			tfss = append(tfss, tfs)
+		}
+		lns, err := db.SearchLabelNames(noDeadlineContext, nil, tfss, tr, numMetrics, numMetrics)
+		if err != nil {
+			t.Fatalf("SearchLabelNames(%v, %v) failed unexpectedly: %s", tfs, &tr, err)
+		}
+		got := sortedSlice(lns)
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("unexpected label values (-want, +got):\n%s", diff)
+		}
+	}
+
+	var tfs *TagFilters
+
+	// Search by empty tag filters (find everything).
+	assertLabelNames(tfs, []string{"__name__"})
+
+	// Simple search by single metric name (metric_0):
+	tfs = NewTagFilters()
+	if err := tfs.Add(nil, []byte("metric_0"), false, false); err != nil {
+		t.Fatalf("cannot add filter: %s", err)
+	}
+	// TODO(@rtm0): The correct behavior is that the search result contains
+	// __name__. Currently it does not and it is a bug. But it is very unlikely
+	// to happen because it is very unlikely that a metric does not have labels.
+	// See: https://github.com/VictoriaMetrics/VictoriaMetrics/issues/11975.
+	assertLabelNames(tfs, []string{})
+
+	// Simple search by single metric name that does not exist.
+	tfs = NewTagFilters()
+	if err := tfs.Add(nil, []byte("does_not_exist"), false, false); err != nil {
+		t.Fatalf("cannot add filter: %s", err)
+	}
+	assertLabelNames(tfs, []string{})
+
+	// Search by metric name regex.
+	tfs = NewTagFilters()
+	if err := tfs.Add(nil, []byte("metric_.*"), false, true); err != nil {
+		t.Fatalf("cannot add filter: %s", err)
+	}
+	assertLabelNames(tfs, []string{"__name__"})
+
+	// Search by metric name regex that matches no metrics.
+	tfs = NewTagFilters()
+	if err := tfs.Add(nil, []byte("does_not_exist.*"), false, true); err != nil {
+		t.Fatalf("cannot add filter: %s", err)
+	}
+	assertLabelNames(tfs, []string{})
+
 }
 
 func TestIndexDBSearchLabelValues(t *testing.T) {
@@ -1724,27 +2013,26 @@ func testIndexDBSearchLabelValues(t *testing.T, disablePerDayIndex bool) {
 	// Search all metric names.
 	// This is equivalent to an HTTP request to /api/v1/label/__name__/values
 	t.Run("allMetricNames", func(t *testing.T) {
-		if disablePerDayIndex {
-			assertLabelValues(t, "", nil, globalIndexTimeRange, allMetricNames)
-			assertLabelValues(t, "__name__", nil, globalIndexTimeRange, allMetricNames)
-		} else {
-			assertLabelValues(t, "", nil, tr1d, allMetricNames)
-			assertLabelValues(t, "", nil, tr2d, allMetricNames)
-			assertLabelValues(t, "__name__", nil, tr1d, allMetricNames)
-			assertLabelValues(t, "__name__", nil, tr2d, allMetricNames)
-		}
+		assertLabelValues(t, "", nil, tr1d, allMetricNames)
+		assertLabelValues(t, "", nil, tr2d, allMetricNames)
+		assertLabelValues(t, "__name__", nil, tr1d, allMetricNames)
+		assertLabelValues(t, "__name__", nil, tr2d, allMetricNames)
 	})
 
 	// Search all `uniq` label values across all metrics.
 	// This is equivalent to an HTTP request to /api/v1/label/uniq/values
 	t.Run("allUniqLabelValuesAcrossAllMetrics", func(t *testing.T) {
+		want := uniqLabelValuesByDay[0]
 		if disablePerDayIndex {
-			assertLabelValues(t, "uniq", nil, globalIndexTimeRange, allUniqLabelValues)
-		} else {
-			assertLabelValues(t, "uniq", nil, tr1d, uniqLabelValuesByDay[0])
-			uniqLabelValues2d := slices.Concat(uniqLabelValuesByDay[0], uniqLabelValuesByDay[1])
-			assertLabelValues(t, "uniq", nil, tr2d, uniqLabelValues2d)
+			want = allUniqLabelValues
 		}
+		assertLabelValues(t, "uniq", nil, tr1d, want)
+
+		want = slices.Concat(uniqLabelValuesByDay[0], uniqLabelValuesByDay[1])
+		if disablePerDayIndex {
+			want = allUniqLabelValues
+		}
+		assertLabelValues(t, "uniq", nil, tr2d, want)
 	})
 
 	// Search `uniq` label values that match `.0*8+` regex across all metrics.
@@ -1756,22 +2044,30 @@ func testIndexDBSearchLabelValues(t *testing.T, disablePerDayIndex bool) {
 		if err := tfs.Add([]byte("uniq"), []byte(".0*8+"), false, true); err != nil {
 			t.Fatalf("cannot add filter: %s", err)
 		}
-		if disablePerDayIndex {
-			assertLabelValues(t, "uniq", tfs, globalIndexTimeRange, []string{
-				"0008", "0088", "0888",
-				"1008", "1088", "1888",
-				"2008", "2088", "2888",
-				"3008", "3088", "3888",
-			})
-		} else {
-			assertLabelValues(t, "uniq", tfs, tr1d, []string{
-				"0008", "0088", "0888",
-			})
-			assertLabelValues(t, "uniq", tfs, tr2d, []string{
-				"0008", "0088", "0888",
-				"1008", "1088", "1888",
-			})
+
+		allDays := []string{
+			"0008", "0088", "0888",
+			"1008", "1088", "1888",
+			"2008", "2088", "2888",
+			"3008", "3088", "3888",
 		}
+
+		want := []string{
+			"0008", "0088", "0888",
+		}
+		if disablePerDayIndex {
+			want = allDays
+		}
+		assertLabelValues(t, "uniq", tfs, tr1d, want)
+
+		want = []string{
+			"0008", "0088", "0888",
+			"1008", "1088", "1888",
+		}
+		if disablePerDayIndex {
+			want = allDays
+		}
+		assertLabelValues(t, "uniq", tfs, tr2d, want)
 	})
 
 	// Search all `uniq` label values for `metric_0004`.
@@ -1784,14 +2080,20 @@ func testIndexDBSearchLabelValues(t *testing.T, disablePerDayIndex bool) {
 		if err := tfs.Add(nil, []byte("metric_0004"), false, false); err != nil {
 			t.Fatalf("cannot add filter: %s", err)
 		}
+
+		allDays := []string{"0004", "1004", "2004", "3004"}
+
+		want := []string{"0004"}
 		if disablePerDayIndex {
-			assertLabelValues(t, "uniq", tfs, globalIndexTimeRange, []string{
-				"0004", "1004", "2004", "3004",
-			})
-		} else {
-			assertLabelValues(t, "uniq", tfs, tr1d, []string{"0004"})
-			assertLabelValues(t, "uniq", tfs, tr2d, []string{"0004", "1004"})
+			want = allDays
 		}
+		assertLabelValues(t, "uniq", tfs, tr1d, want)
+
+		want = []string{"0004", "1004"}
+		if disablePerDayIndex {
+			want = allDays
+		}
+		assertLabelValues(t, "uniq", tfs, tr2d, want)
 	})
 
 	// Search all `uniq` label values for `metric_0*9+`.
@@ -1804,22 +2106,31 @@ func testIndexDBSearchLabelValues(t *testing.T, disablePerDayIndex bool) {
 		if err := tfs.Add(nil, []byte("metric_0*9+"), false, true); err != nil {
 			t.Fatalf("cannot add filter: %s", err)
 		}
-		if disablePerDayIndex {
-			assertLabelValues(t, "uniq", tfs, globalIndexTimeRange, []string{
-				"0009", "0099", "0999",
-				"1009", "1099", "1999",
-				"2009", "2099", "2999",
-				"3009", "3099", "3999",
-			})
-		} else {
-			assertLabelValues(t, "uniq", tfs, tr1d, []string{
-				"0009", "0099", "0999",
-			})
-			assertLabelValues(t, "uniq", tfs, tr2d, []string{
-				"0009", "0099", "0999",
-				"1009", "1099", "1999",
-			})
+
+		allDays := []string{
+			"0009", "0099", "0999",
+			"1009", "1099", "1999",
+			"2009", "2099", "2999",
+			"3009", "3099", "3999",
 		}
+
+		want := []string{
+			"0009", "0099", "0999",
+		}
+		if disablePerDayIndex {
+			want = allDays
+		}
+		assertLabelValues(t, "uniq", tfs, tr1d, want)
+
+		want = []string{
+			"0009", "0099", "0999",
+			"1009", "1099", "1999",
+		}
+		if disablePerDayIndex {
+			want = allDays
+		}
+		assertLabelValues(t, "uniq", tfs, tr2d, want)
+
 	})
 
 	// Same as above only the metricID search result is bigger than
@@ -1839,22 +2150,30 @@ func testIndexDBSearchLabelValues(t *testing.T, disablePerDayIndex bool) {
 		if err := tfs.Add(nil, []byte("metric_0*9+"), false, true); err != nil {
 			t.Fatalf("cannot add filter: %s", err)
 		}
-		if disablePerDayIndex {
-			assertLabelValues(t, "uniq", tfs, globalIndexTimeRange, []string{
-				"0009", "0099", "0999",
-				"1009", "1099", "1999",
-				"2009", "2099", "2999",
-				"3009", "3099", "3999",
-			})
-		} else {
-			assertLabelValues(t, "uniq", tfs, tr1d, []string{
-				"0009", "0099", "0999",
-			})
-			assertLabelValues(t, "uniq", tfs, tr2d, []string{
-				"0009", "0099", "0999",
-				"1009", "1099", "1999",
-			})
+
+		allDays := []string{
+			"0009", "0099", "0999",
+			"1009", "1099", "1999",
+			"2009", "2099", "2999",
+			"3009", "3099", "3999",
 		}
+
+		want := []string{
+			"0009", "0099", "0999",
+		}
+		if disablePerDayIndex {
+			want = allDays
+		}
+		assertLabelValues(t, "uniq", tfs, tr1d, want)
+
+		want = []string{
+			"0009", "0099", "0999",
+			"1009", "1099", "1999",
+		}
+		if disablePerDayIndex {
+			want = allDays
+		}
+		assertLabelValues(t, "uniq", tfs, tr2d, want)
 	})
 }
 
@@ -1989,9 +2308,6 @@ func testIndexDBDeleteSeries(t *testing.T, disablePerDayIndex bool) {
 		t.Fatalf("unexpected error in TagFilters.Add: %v", err)
 	}
 	tr := trAllDays
-	if disablePerDayIndex {
-		tr = globalIndexTimeRange
-	}
 	assertMetricNames(tfs, tr, allMetricNames)
 
 	gotMetricIDs, err := db.DeleteSeries(noDeadlineContext, nil, []*TagFilters{tfs}, 1e9)
@@ -2057,9 +2373,6 @@ func testIndexDBGetTSDBStatus(t *testing.T, disablePerDayIndex bool) {
 
 	// Get TSDB status with nil filters.
 	tsdbStatusDate := baseDate
-	if disablePerDayIndex {
-		tsdbStatusDate = globalIndexDate
-	}
 	status, err := db.GetTSDBStatus(noDeadlineContext, nil, nil, tsdbStatusDate, "day", 5, 1e6)
 	if err != nil {
 		t.Fatalf("error in GetTSDBStatus with nil filters: %s", err)
@@ -2404,32 +2717,57 @@ func TestIsSingleMetricNameFilter(t *testing.T) {
 	f([]*TagFilters{tfs1, tfs2}, false)
 }
 
-// searchMetricIDs searches metricIDs by tag filters within the given time
-// range.
-//
-// If the number of unique metricIDs exceeds maxMetrics limit, the method
-// returns an error.
-//
-// The method must only be used in lib/storage unit tests.
-func (db *indexDB) searchMetricIDs(ctx context.Context, tfss []*TagFilters, tr TimeRange, maxMetrics int) (*uint64set.Set, error) {
-	if tr == globalIndexTimeRange {
-		return db.searchMetricIDsByDateAndFilters(ctx, nil, globalIndexDate, tfss, maxMetrics)
-	}
-
-	all := &uint64set.Set{}
-	minDate, maxDate := tr.DateRange()
-	for date := minDate; date <= maxDate; date++ {
-		metricIDs, err := db.searchMetricIDsByDateAndFilters(ctx, nil, date, tfss, maxMetrics)
-		if err != nil {
-			return nil, err
-		}
-		// Do not use UnionMayOwn because the search result may be coming from
-		// the tfssCache and its contents must not be modified.
-		all.Union(metricIDs)
-		if all.Len() > maxMetrics {
-			return nil, errTooManyTimeseries(maxMetrics)
+func TestIndexItems(t *testing.T) {
+	f := func(got, want *indexItems) {
+		t.Helper()
+		if diff := cmp.Diff(want, got, cmp.AllowUnexported(indexItems{})); diff != "" {
+			t.Fatalf("unexpected indexItems (-want, +got):\n%s", diff)
 		}
 	}
 
-	return all, nil
+	a := []byte{1}
+	b := []byte{2, 2}
+	c := []byte{3, 3, 3}
+	d := []byte{4, 4, 4, 4}
+
+	got := &indexItems{}
+
+	got.B = append(got.B, a...)
+	got.Next()
+	f(got, &indexItems{
+		B:     a,
+		Items: [][]byte{a},
+		start: len(a),
+	})
+
+	got.B = append(got.B, b...)
+	got.Next()
+	f(got, &indexItems{
+		B:     slices.Concat(a, b),
+		Items: [][]byte{a, b},
+		start: len(a) + len(b),
+	})
+
+	got.B = append(got.B, c...)
+	got.Next()
+	f(got, &indexItems{
+		B:     slices.Concat(a, b, c),
+		Items: [][]byte{a, b, c},
+		start: len(a) + len(b) + len(c),
+	})
+
+	got.B = append(got.B, d...)
+	got.Next()
+	f(got, &indexItems{
+		B:     slices.Concat(a, b, c, d),
+		Items: [][]byte{a, b, c, d},
+		start: len(a) + len(b) + len(c) + len(d),
+	})
+
+	got.reset()
+	f(got, &indexItems{
+		B:     []byte{},
+		Items: [][]byte{},
+		start: 0,
+	})
 }

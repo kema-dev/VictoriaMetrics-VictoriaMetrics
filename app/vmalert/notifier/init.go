@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/VictoriaMetrics/VictoriaMetrics/app/vmalert/datasource"
@@ -24,6 +23,8 @@ import (
 var (
 	configPath                    = flag.String("notifier.config", "", "Path to configuration file for notifiers")
 	suppressDuplicateTargetErrors = flag.Bool("notifier.suppressDuplicateTargetErrors", false, "Whether to suppress 'duplicate target' errors during discovery")
+	sanitizeLabelNames            = flag.Bool("notifier.sanitizeLabelNames", true, "Whether to replace characters outside [a-zA-Z0-9_:] in alert label names with underscores before sending alerts to notifiers. "+
+		"Set it to false only if all notifiers support UTF-8 label names, e.g. Alertmanager >= v0.27.0 not running in classic-mode.")
 
 	addrs = flagutil.NewArrayString("notifier.url", "Prometheus Alertmanager URL, e.g. http://127.0.0.1:9093. "+
 		"List all Alertmanager URLs if it runs in the cluster mode to ensure high availability.")
@@ -106,8 +107,6 @@ func InitAlertURLGeneratorFn(externalURL *url.URL, externalAlertSource string, v
 var (
 	// getActiveNotifiers returns the current list of Notifier objects.
 	getActiveNotifiers func() []Notifier
-	// globalAlertRelabelCfg stores the parsed alert relabeling config from the config file if there is
-	globalAlertRelabelCfg atomic.Pointer[promrelabel.ParsedConfigs]
 
 	// cw holds a configWatcher for configPath configuration file
 	// configWatcher provides a list of Notifier objects discovered
@@ -274,12 +273,7 @@ func GetTargets() map[TargetType][]Target {
 	targets := make(map[TargetType][]Target)
 	// use cached targets from configWatcher instead of getActiveNotifiers for the extra target labels
 	if cw != nil {
-		cw.targetsMu.RLock()
-		for key, ns := range cw.targets {
-			targets[key] = append(targets[key], ns...)
-		}
-		cw.targetsMu.RUnlock()
-		return targets
+		return cw.getTargets()
 	}
 
 	// static notifiers don't have labels
@@ -296,7 +290,10 @@ func Send(ctx context.Context, alerts []Alert, notifierHeaders map[string]string
 	alertsToSend := make([]Alert, 0, len(alerts))
 	lblss := make([][]prompb.Label, 0, len(alerts))
 	// apply global relabel config first without modifying original alerts in alerts
-	rc := globalAlertRelabelCfg.Load()
+	var rc *promrelabel.ParsedConfigs
+	if cw != nil {
+		rc = cw.alertRelabelConfigs()
+	}
 	for _, a := range alerts {
 		lbls := a.applyRelabelingIfNeeded(rc)
 		if len(lbls) == 0 {

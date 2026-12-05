@@ -286,8 +286,14 @@ type URLMap struct {
 	// SrcQueryArgs is an optional list of query args, which must match request URL query args.
 	SrcQueryArgs []*QueryArg `yaml:"src_query_args,omitempty"`
 
+	// SrcQueryArgsMatchAll instructs matching all the SrcQueryArgs entries instead of any of them.
+	SrcQueryArgsMatchAll bool `yaml:"src_query_args_match_all,omitempty"`
+
 	// SrcHeaders is an optional list of headers, which must match request headers.
 	SrcHeaders []*Header `yaml:"src_headers,omitempty"`
+
+	// SrcHeadersMatchAll instructs matching all the SrcHeaders entries instead of any of them.
+	SrcHeadersMatchAll bool `yaml:"src_headers_match_all,omitempty"`
 
 	// UrlPrefix contains backend url prefixes for the proxied request url.
 	URLPrefix *URLPrefix `yaml:"url_prefix,omitempty"`
@@ -573,12 +579,12 @@ func (up *URLPrefix) discoverBackendAddrsIfNeeded() {
 
 	// Discover ips for all the backendURLs
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*time.Duration(intervalSec))
-	hostToAddrs := make(map[string][]string)
+	backendHostToAddrs := make(map[string][]string)
 	for _, bu := range up.busOriginal {
 		host := bu.Hostname()
 		port := bu.Port()
-		if hostToAddrs[host] != nil {
-			// ips for the given host have been already discovered
+		if _, ok := backendHostToAddrs[bu.Host]; ok {
+			// ips for the given host and port have been already discovered
 			continue
 		}
 
@@ -589,7 +595,6 @@ func (up *URLPrefix) discoverBackendAddrsIfNeeded() {
 			_, addrs, err := netutil.Resolver.LookupSRV(ctx, "", "", srvHost)
 			if err != nil {
 				logger.Warnf("cannot discover backend SRV records for %s: %s; use it literally", bu, err)
-				resolvedAddrs = []string{host}
 			} else {
 				resolvedAddrs = make([]string, len(addrs))
 				for i, addr := range addrs {
@@ -604,7 +609,6 @@ func (up *URLPrefix) discoverBackendAddrsIfNeeded() {
 			addrs, err := netutil.Resolver.LookupIPAddr(ctx, host)
 			if err != nil {
 				logger.Warnf("cannot discover backend IPs for %s: %s; use it literally", bu, err)
-				resolvedAddrs = []string{host}
 			} else {
 				resolvedAddrs = make([]string, 0, len(addrs))
 				for _, addr := range addrs {
@@ -624,15 +628,19 @@ func (up *URLPrefix) discoverBackendAddrsIfNeeded() {
 		}
 		// sort resolvedAddrs, so they could be compared below in areEqualBackendURLs()
 		sort.Strings(resolvedAddrs)
-		hostToAddrs[host] = resolvedAddrs
+		backendHostToAddrs[bu.Host] = resolvedAddrs
 	}
 	cancel()
 
 	// generate new backendURLs for the resolved IPs
 	busNew := newBackendURLs()
 	for _, bu := range up.busOriginal {
-		host := bu.Hostname()
-		for _, addr := range hostToAddrs[host] {
+		addrs := backendHostToAddrs[bu.Host]
+		if addrs == nil {
+			busNew.add(bu)
+			continue
+		}
+		for _, addr := range addrs {
 			buCopy := *bu
 			buCopy.Host = addr
 			busNew.add(&buCopy)
@@ -1214,6 +1222,12 @@ func (ui *UserInfo) initURLs() error {
 			}
 			return fmt.Errorf("missing `src_paths`, `src_hosts`, `src_query_args` and `src_headers` in `url_map`")
 		}
+		if e.SrcQueryArgsMatchAll && len(e.SrcQueryArgs) == 0 {
+			return fmt.Errorf("`src_query_args_match_all` cannot be used without `src_query_args` in `url_map`")
+		}
+		if e.SrcHeadersMatchAll && len(e.SrcHeaders) == 0 {
+			return fmt.Errorf("`src_headers_match_all` cannot be used without `src_headers` in `url_map`")
+		}
 		if e.URLPrefix == nil {
 			return fmt.Errorf("missing `url_prefix` in `url_map`")
 		}
@@ -1346,7 +1360,6 @@ func getAuthTokensFromRequest(r *http.Request) []string {
 		ats = append(ats, at)
 	}
 
-	ats = append(ats, getSSOAuthTokensFromRequest(authConfig.Load(), r)...)
 	return ats
 }
 

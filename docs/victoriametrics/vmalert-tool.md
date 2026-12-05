@@ -40,7 +40,9 @@ which aren't always backward compatible with [PromQL](https://prometheus.io/docs
 
 ### Limitations
 
-* vmalert-tool evaluates all the groups defined in `rule_files` using `evaluation_interval`(default `1m`) instead of `interval` under each rule group.
+* vmalert-tool evaluates all the groups defined in `rule_files` using `evaluation_interval`(default `1m`) instead of `interval` under each rule group unless `-respectGroupInterval` is set.
+* vmalert-tool ignores `eval_offset` and `eval_delay` of rule groups: every group is evaluated exactly at the test timestamps, with `-respectGroupInterval` as well.
+* The default test start time is `2000-01-01T00:00:00Z` instead of `1970-01-01T00:00:00Z` as in promtool, and `start_timestamp` can't be earlier than `1970-01-02T00:00:00Z`. Tests copied from promtool that rely on the default start time or set `start_timestamp` within `1970-01-01` need to be updated. See [Time within tests](https://docs.victoriametrics.com/victoriametrics/vmalert-tool/#time-within-tests).
 * vmalert-tool shares the same limitation with [vmalert](https://docs.victoriametrics.com/victoriametrics/vmalert/#limitations) on chaining rules under one group:
 
 >by default, rules execution is sequential within one group, but persistence of execution results to remote storage is asynchronous. Hence, user shouldn’t rely on chaining of recording rules when result of previous recording rule is reused in the next one;
@@ -73,7 +75,8 @@ The configuration format for files specified in `--files` cmd-line flag is the f
 rule_files:
   [ - <string> ]
 
-# The evaluation interval for rules specified in `rule_files`
+# The file-wide evaluation interval used for every rule group from `rule_files`
+# unless `-respectGroupInterval` is set
 [ evaluation_interval: <duration> | default = 1m ]
 
 # Groups listed below will be evaluated by order.
@@ -97,6 +100,11 @@ input_series:
 
 # Name of the test group, optional
 [ name: <string> ]
+
+# Start time of the test group, as a Unix timestamp in seconds or an RFC3339 string.
+# Samples of input_series start at this time, and eval_time is relative to it.
+# Must be between 1970-01-02T00:00:00Z and the current time.
+[ start_timestamp: <number> | <string> | default = 2000-01-01T00:00:00Z ]
 
 # Unit tests for alerting rules
 alert_rule_test:
@@ -288,6 +296,11 @@ In all tests, functions that depend on the current time, such as `time()` and `d
 
 By default, at the start of test evaluation, `time()` returns `946684800` (Unix timestamp: January 1, 2000, at 00:00:00 UTC). The `eval_time` field specifies a duration relative to this test start time. Therefore, by default, `time()` returns `946684800 + eval_time`.
 
+The test start time can be changed per test group with `start_timestamp` {{% available_from "v1.158.0" %}}. It accepts a Unix timestamp in seconds, such as `1700000000`, or an RFC3339 string, such as `2023-11-14T22:13:20Z`. Then `time()` returns `start_timestamp + eval_time`.
+
+`start_timestamp` can't be earlier than `1970-01-02T00:00:00Z`, since the whole `1970-01-01` day is reserved for global index search in VictoriaMetrics storage, and samples on that day are dropped. See [#11326](https://github.com/VictoriaMetrics/VictoriaMetrics/pull/11326).
+Samples more than 2 days ahead of the current time are dropped too, so do not set `start_timestamp` in the future.
+
 ### Debug mode
 
 vmalert-tool can print additional log messages for specific alerting rules, similar to [vmalert](https://docs.victoriametrics.com/victoriametrics/vmalert/#debug-mode), by following these steps:
@@ -330,4 +343,6 @@ Run `vmalert-tool unittest --help` to get all configuration options:
     Optional local port for incoming HTTP requests. If not specified, a random unoccupied port will be used.
   -loggerLevel
     Minimum level of errors to log. Possible values: INFO, WARN, ERROR, FATAL, PANIC (default "ERROR").
+  -respectGroupInterval
+    Whether to evaluate every rule group on its own interval instead of the file-wide evaluation_interval. Groups without interval keep using evaluation_interval. Disabled by default for backward compatibility. (default: false)
 ```
